@@ -34,10 +34,41 @@ interface Session {
   pending: PendingToolCall[]
   backlog: ServerEvent[]
   turnId?: string
+  replay?: string
 }
 
 function textOf(blocks: readonly ContentBlock[]): string {
   return blocks.map(block => block.type === 'text' ? block.text : '').join('')
+}
+
+function systemText(options: GenerateOptions): string {
+  if (typeof options.system === 'string' && options.system.length > 0) return options.system
+  const message = options.messages.find(entry => entry.role === 'system')
+  if (message === undefined) return ''
+  return message.content.filter(block => block.type === 'text').map(block => block.text).join('\n')
+}
+
+function transcript(options: GenerateOptions): string {
+  const toolNames = new Map<string, string>()
+  for (const message of options.messages) {
+    for (const block of message.content) {
+      if (block.type === 'tool-call') toolNames.set(block.id, block.name)
+    }
+  }
+  const lines: string[] = []
+  for (const message of options.messages) {
+    if (message.role === 'system' || message.role === 'developer') continue
+    const body = message.content.map(block => {
+      if (block.type === 'text') return block.text
+      if (block.type === 'tool-call') return `[tool call ${block.name}] ${block.arguments}`
+      return ''
+    }).filter(Boolean).join('\n')
+    if (body === '') continue
+    lines.push(message.role === 'tool'
+      ? `TOOL RESULT${toolNames.has(message.toolCallId) ? ` (${toolNames.get(message.toolCallId)})` : ''}:\n${body}`
+      : `${message.role.toUpperCase()}:\n${body}`)
+  }
+  return lines.join('\n\n')
 }
 
 function newUserText(options: GenerateOptions): string {
@@ -145,7 +176,7 @@ export class CodexAppServerAdapter extends LlmAdapter {
   private async createSession(options: GenerateOptions): Promise<Session> {
     const tools = JSON.stringify(toolSpec(options))
     const system = [
-      options.system ?? '',
+      systemText(options),
       'You are the model inside DeepSeek Harness. Use only the supplied dynamic tools.',
       'Never call built-in Codex tools. Call at most one dynamic tool at a time.',
     ].filter(Boolean).join('\n\n')
@@ -163,13 +194,19 @@ export class CodexAppServerAdapter extends LlmAdapter {
 
   private async session(options: GenerateOptions): Promise<Session> {
     const key = sessionKey(options)
+    const tools = JSON.stringify(toolSpec(options))
     let session = this.sessions.get(key)
     if (session === undefined) {
       session = await this.createSession(options)
       this.sessions.set(key, session)
-    }
-    if (session.tools !== JSON.stringify(toolSpec(options))) {
-      throw new LlmError('Codex tool schemas changed during an active Harness session', 'UNSUPPORTED_OPTION')
+    } else if (session.tools !== tools && session.pending.length === 0) {
+      // Harness may add or remove tools mid-session (skills, handoff, ...).
+      // The Codex thread's dynamic tools are fixed at thread/start, so start a
+      // fresh thread with the current set and replay the conversation into it.
+      const replay = transcript(options)
+      session = await this.createSession(options)
+      session.replay = replay
+      this.sessions.set(key, session)
     }
     return session
   }
@@ -236,10 +273,12 @@ export class CodexAppServerAdapter extends LlmAdapter {
     if (session.pending.length > 0) {
       await this.resumeTools(session, options)
     } else {
+      const firstInput = session.replay !== undefined ? session.replay : newUserText(options)
+      session.replay = undefined
       session.turnId = await this.server.startTurn(session.threadId, {
         model: options.model,
         ...options.reasoningEffort === undefined ? {} : { effort: String(options.reasoningEffort) },
-        input: [{ type: 'text', text: newUserText(options) }],
+        input: [{ type: 'text', text: firstInput }],
       })
     }
 

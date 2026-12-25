@@ -32,6 +32,12 @@ You do not need an OpenAI API key. The package does not copy another Codex insta
 - **Full Codex access by default.** Codex threads are created with `approvalPolicy: "never"`
   and `sandbox: "danger-full-access"` (upstream used `read-only`), so the model's environment
   prompt does not declare the workspace read-only and file edits can run.
+- **Tool-registry changes mid-session.** DSH may add or remove tools during a session (e.g.
+  `session_handoff` disappears when session pressure drops). Codex accepts dynamic tools only
+  at `thread/start`, so instead of failing the turn with `UNSUPPORTED_OPTION`, the adapter
+  starts a fresh Codex thread with the current tool set and replays the Harness conversation
+  into it. The leading Harness system message is also passed as Codex base instructions, since
+  `options.system` is empty for loop-built requests.
 - **Declared compatibility.** `engines.dsh` and `dsh.compatibility.dshReleases` mark DSH
   0.2.x releases as supported.
 

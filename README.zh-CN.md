@@ -7,6 +7,7 @@
 > - `@openai/codex` 升级到 `0.180.0`（模型列表包含 GPT-6.x，如 `gpt-6.3-astra`；旧版 0.146 只返回 `gpt-5.6-luna`）
 > - 支持 `<CODEX_HOME>/proxy.env` / `DSH_CODEX_PROXY` / `SSL_CERT_FILE`
 > - 默认以 `approvalPolicy: "never"`、`sandbox: "danger-full-access"` 创建 Codex 线程（上游为 `read-only`），模型不会认为工作区只读，可执行文件写入
+> - 会话中途工具清单变化时不再抛 `UNSUPPORTED_OPTION`：用新的动态工具新建 Codex thread 并重放 Harness 对话记录；首条 system 消息也作为 baseInstructions 传入
 > - 容器内请用设备码登录：`dsh-codex-login --device-auth`
 >
 > 完整说明见 [README.md](README.md)。
