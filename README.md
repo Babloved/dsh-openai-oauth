@@ -29,6 +29,9 @@ You do not need an OpenAI API key. The package does not copy another Codex insta
   `DSH_CODEX_PROXY` is merged into the environment of both the Codex app-server and the login
   child process, and `SSL_CERT_FILE` is honored. This matters in containers behind a proxy or
   with an empty `/etc/ssl/certs`.
+- **Full Codex access by default.** Codex threads are created with `approvalPolicy: "never"`
+  and `sandbox: "danger-full-access"` (upstream used `read-only`), so the model's environment
+  prompt does not declare the workspace read-only and file edits can run.
 - **Declared compatibility.** `engines.dsh` and `dsh.compatibility.dshReleases` mark DSH
   0.2.x releases as supported.
 
