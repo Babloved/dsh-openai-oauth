@@ -1,11 +1,39 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
+import { existsSync } from 'node:fs'
 import { mkdir } from 'node:fs/promises'
 import { createRequire } from 'node:module'
+import { dirname, join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { codexHome } from './paths.js'
 import { codexProxyEnv } from './proxy.js'
 
 type JsonObject = Record<string, unknown>
+
+/**
+ * On Windows the native Codex binary is a console executable. Spawning the
+ * Node wrapper (`@openai/codex/bin/codex.js`) from the GUI Harness process
+ * makes Windows allocate a fresh visible console window (Windows Terminal) for
+ * it; closing that window sends CTRL_CLOSE_EVENT and kills the app-server
+ * with STATUS_CONTROL_C_EXIT (0xC000013A / 3221225786). Spawn the native
+ * binary directly with `windowsHide` so it never gets a visible console.
+ */
+function nativeCodexBinary(require: NodeRequire): string | undefined {
+  if (process.platform !== 'win32') return undefined
+  const target = process.arch === 'arm64' ? 'aarch64-pc-windows-msvc' : 'x86_64-pc-windows-msvc'
+  const platformPackage = process.arch === 'arm64' ? '@openai/codex-win32-arm64' : '@openai/codex-win32-x64'
+  const roots: string[] = []
+  try {
+    roots.push(dirname(require.resolve(`${platformPackage}/package.json`)))
+  } catch { /* fall through to the main package's vendor directory */ }
+  try {
+    roots.push(dirname(require.resolve('@openai/codex/package.json')))
+  } catch { /* no Codex package */ }
+  for (const root of roots) {
+    const binary = join(root, 'vendor', target, 'bin', 'codex.exe')
+    if (existsSync(binary)) return binary
+  }
+  return undefined
+}
 export type ServerEvent = { method: string; params: JsonObject; requestId?: string | number }
 
 class EventQueue {
@@ -64,9 +92,7 @@ export class AppServer {
     const home = codexHome()
     await mkdir(home, { recursive: true, mode: 0o700 })
     const require = createRequire(import.meta.url)
-    const codex = require.resolve('@openai/codex/bin/codex.js')
-    this.child = spawn(process.execPath, [
-      codex,
+    const codexArgs = [
       '-c', 'features.shell_tool=false',
       '-c', 'features.goals=false',
       '-c', 'features.apps=false',
@@ -84,11 +110,25 @@ export class AppServer {
       '-c', 'web_search="disabled"',
       '-c', 'agents.enabled=false',
       '-c', 'project_doc_max_bytes=0',
+      // Do not advertise Codex's bundled system skills (e.g. "imagegen") to
+      // the model: Harness has its own skill tool, so the model would try to
+      // load them by name there ("skill imagegen is unknown"), and the built-in
+      // image_gen tool is already offered by the image_generation feature.
+      '-c', 'skills.bundled.enabled=false',
       'app-server', '--stdio',
-    ], {
+    ]
+    const native = nativeCodexBinary(require)
+    const command = native ?? process.execPath
+    const args = native === undefined
+      ? [require.resolve('@openai/codex/bin/codex.js'), ...codexArgs]
+      : codexArgs
+    this.child = spawn(command, args, {
       cwd: home,
       env: { ...process.env, ...codexProxyEnv(home), CODEX_HOME: home },
       stdio: ['pipe', 'pipe', 'pipe'],
+      // Keep the Windows app-server off any visible console: closing that
+      // console would kill it with STATUS_CONTROL_C_EXIT (0xC000013A).
+      windowsHide: true,
     })
     createInterface({ input: this.child.stdout }).on('line', line => this.receive(JSON.parse(line) as JsonObject))
     this.child.stderr.on('data', chunk => process.stderr.write(chunk))

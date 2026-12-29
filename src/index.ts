@@ -1,5 +1,6 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-host-webserver'
+import { readFile } from 'node:fs/promises'
 import {
   LlmAdapter,
   LlmError,
@@ -31,10 +32,14 @@ interface PendingToolCall {
 interface Session {
   threadId: string
   tools: string
+  /** Codex wire tool name -> Harness tool name */
+  toolNames: Map<string, string>
   pending: PendingToolCall[]
   backlog: ServerEvent[]
   turnId?: string
   replay?: string
+  /** Thread must be replaced on the next request (e.g. an interrupt never settled). */
+  broken?: boolean
 }
 
 function textOf(blocks: readonly ContentBlock[]): string {
@@ -71,14 +76,84 @@ function transcript(options: GenerateOptions): string {
   return lines.join('\n\n')
 }
 
-function newUserText(options: GenerateOptions): string {
+/** Durable image reader/writer from the Harness `attachments` service. */
+interface AttachmentImageReader {
+  readImage(ref: unknown, signal?: AbortSignal): Promise<{ data: Uint8Array; ref?: { mediaType?: string } }>
+  saveImage?(input: { data: Uint8Array; mediaType: string; name?: string }): Promise<unknown>
+}
+
+type ResolveAttachments = () => AttachmentImageReader | undefined
+
+/**
+ * Full feature table for a Codex thread. `thread/start`'s `config.features`
+ * replaces the process-level table for that thread, so every disabled feature
+ * is restated here; only the built-in image generator is enabled so the model
+ * can draw on the user's ChatGPT plan (no OPENAI_API_KEY needed).
+ */
+const THREAD_FEATURES = {
+  shell_tool: false,
+  goals: false,
+  apps: false,
+  browser_use: false,
+  computer_use: false,
+  hooks: false,
+  image_generation: true,
+  in_app_browser: false,
+  multi_agent: false,
+  plugins: false,
+  skill_search: false,
+  tool_suggest: false,
+  unified_exec: false,
+  workspace_dependencies: false,
+}
+
+/**
+ * Codex `turn/start.input` items for the user messages after the last
+ * assistant message: text runs become `text` items and image blocks become
+ * `image` items carrying a base64 data URL.
+ */
+async function newUserInput(
+  options: GenerateOptions,
+  resolveAttachments: ResolveAttachments,
+  signal?: AbortSignal,
+): Promise<Record<string, unknown>[]> {
   const lastAssistant = options.messages.findLastIndex(message => message.role === 'assistant')
-  return options.messages.slice(lastAssistant + 1)
-    .filter(message => message.role === 'user')
-    .flatMap(message => message.content)
-    .filter(block => block.type === 'text')
-    .map(block => block.text)
-    .join('\n\n')
+  const items: Record<string, unknown>[] = []
+  let text = ''
+  const flushText = (): void => {
+    if (text.length > 0) {
+      items.push({ type: 'text', text })
+      text = ''
+    }
+  }
+  for (const message of options.messages.slice(lastAssistant + 1)) {
+    if (message.role !== 'user') continue
+    for (const block of message.content) {
+      if (block.type === 'text') {
+        text += `${text.length > 0 ? '\n\n' : ''}${block.text}`
+        continue
+      }
+      if (block.type !== 'image') continue
+      flushText()
+      if (block.offloaded === true) {
+        items.push({ type: 'text', text: `[image omitted: ${String(block.attachment.attachmentId)}]` })
+        continue
+      }
+      const attachments = resolveAttachments()
+      if (attachments === undefined) {
+        throw new LlmError('Codex app-server image input requires the durable attachment service', 'UNSUPPORTED_CONTENT')
+      }
+      const stored = await attachments.readImage(block.attachment, signal)
+      const mediaType = block.attachment.mediaType ?? stored.ref?.mediaType ?? 'image/png'
+      items.push({
+        type: 'image',
+        url: `data:${mediaType};base64,${Buffer.from(stored.data).toString('base64')}`,
+      })
+    }
+  }
+  flushText()
+  if (items.length === 0) items.push({ type: 'text', text: '' })
+  return items
 }
 
 function toolResults(options: GenerateOptions): Map<string, ToolResultMessage> {
@@ -90,13 +165,62 @@ function toolResults(options: GenerateOptions): Map<string, ToolResultMessage> {
   return results
 }
 
-function toolSpec(options: GenerateOptions): Record<string, unknown>[] {
-  return (options.tools ?? []).map(tool => ({
-    type: 'function',
-    name: tool.name,
-    description: tool.description,
-    inputSchema: tool.parameters,
-  }))
+const CODEX_TOOL_NAME_MAX = 128
+
+function fnv1a(value: string): number {
+  let hash = 0x811c9dc5
+  for (let index = 0; index < value.length; index += 1) {
+    hash ^= value.charCodeAt(index)
+    hash = Math.imul(hash, 0x01000193) >>> 0
+  }
+  return hash >>> 0
+}
+
+/**
+ * Codex app-server accepts dynamic tool names only as 1..128 characters of
+ * [a-zA-Z0-9_-] and reserves "mcp" and the "mcp__*" namespace for its own MCP
+ * tools. Harness names MCP tools "mcp__<server>__<tool>", so map those (and
+ * any other invalid or overlong name) to a wire name and translate back on
+ * the item/tool/call event.
+ */
+function codexToolName(name: string, used: Set<string>): string {
+  let wire = name.replace(/[^a-zA-Z0-9_-]/g, '_') || 'tool'
+  if (wire === 'mcp' || wire.startsWith('mcp__')) {
+    wire = wire === 'mcp' ? 'mcp_' : `mcp${wire.slice(4)}`
+  }
+  if (wire.length > CODEX_TOOL_NAME_MAX) {
+    const suffix = `_${fnv1a(name).toString(36)}`
+    wire = `${wire.slice(0, CODEX_TOOL_NAME_MAX - suffix.length)}${suffix}`
+  }
+  let candidate = wire
+  for (let n = 2; used.has(candidate); n += 1) {
+    const suffix = `_${n}`
+    candidate = `${wire.slice(0, CODEX_TOOL_NAME_MAX - suffix.length)}${suffix}`
+  }
+  used.add(candidate)
+  return candidate
+}
+
+interface ToolSpec {
+  spec: Record<string, unknown>[]
+  /** Codex wire tool name -> Harness tool name */
+  names: Map<string, string>
+}
+
+function toolSpec(options: GenerateOptions): ToolSpec {
+  const used = new Set<string>()
+  const names = new Map<string, string>()
+  const spec = (options.tools ?? []).map(tool => {
+    const wire = codexToolName(tool.name, used)
+    names.set(wire, tool.name)
+    return {
+      type: 'function',
+      name: wire,
+      description: tool.description,
+      inputSchema: tool.parameters,
+    }
+  })
+  return { spec, names }
 }
 
 function sessionKey(options: GenerateOptions): string {
@@ -110,12 +234,14 @@ function eventThreadItem(event: ServerEvent): Record<string, unknown> | undefine
 
 export class CodexAppServerAdapter extends LlmAdapter {
   private readonly server: AppServer
+  private readonly resolveAttachments: ResolveAttachments
   private readonly sessions = new Map<string, Session>()
   private modelsCache?: Record<string, unknown>[]
 
-  constructor(server = new AppServer()) {
+  constructor(server = new AppServer(), resolveAttachments: ResolveAttachments = () => undefined) {
     super()
     this.server = server
+    this.resolveAttachments = resolveAttachments
   }
 
   override providerInfo(provider: string): { id: string; name: string } {
@@ -174,11 +300,13 @@ export class CodexAppServerAdapter extends LlmAdapter {
   }
 
   private async createSession(options: GenerateOptions): Promise<Session> {
-    const tools = JSON.stringify(toolSpec(options))
+    const { spec, names } = toolSpec(options)
+    const tools = JSON.stringify(spec)
     const system = [
       systemText(options),
-      'You are the model inside DeepSeek Harness. Use only the supplied dynamic tools.',
-      'Never call built-in Codex tools. Call at most one dynamic tool at a time.',
+      'You are the model inside DeepSeek Harness. Use the supplied dynamic tools for all work.',
+      'When the user asks you to create, draw, or edit an image, use the built-in image_gen tool; the generated image is shown to the user automatically, so describe what you made briefly instead of writing a path.',
+      'Never call any other built-in Codex tool. Call at most one dynamic tool at a time.',
     ].filter(Boolean).join('\n\n')
     const threadId = await this.server.startThread({
       model: options.model,
@@ -187,22 +315,24 @@ export class CodexAppServerAdapter extends LlmAdapter {
       sandbox: 'danger-full-access',
       ephemeral: false,
       baseInstructions: system,
-      dynamicTools: toolSpec(options),
+      dynamicTools: spec,
+      config: { features: THREAD_FEATURES },
     })
-    return { threadId, tools, pending: [], backlog: [] }
+    return { threadId, tools, toolNames: names, pending: [], backlog: [] }
   }
 
   private async session(options: GenerateOptions): Promise<Session> {
     const key = sessionKey(options)
-    const tools = JSON.stringify(toolSpec(options))
+    const tools = JSON.stringify(toolSpec(options).spec)
     let session = this.sessions.get(key)
     if (session === undefined) {
       session = await this.createSession(options)
       this.sessions.set(key, session)
-    } else if (session.tools !== tools && session.pending.length === 0) {
-      // Harness may add or remove tools mid-session (skills, handoff, ...).
-      // The Codex thread's dynamic tools are fixed at thread/start, so start a
-      // fresh thread with the current set and replay the conversation into it.
+    } else if (session.broken === true || (session.tools !== tools && session.pending.length === 0)) {
+      // Harness may add or remove tools mid-session (skills, handoff, ...), or
+      // the previous turn could not be cancelled cleanly. The Codex thread's
+      // dynamic tools are fixed at thread/start, so start a fresh thread with
+      // the current set and replay the conversation into it.
       const replay = transcript(options)
       session = await this.createSession(options)
       session.replay = replay
@@ -224,6 +354,55 @@ export class CodexAppServerAdapter extends LlmAdapter {
     session.pending = []
   }
 
+  /** Answer pending Codex tool calls as cancelled so the old turn can settle. */
+  private async cancelPendingToolCalls(session: Session): Promise<void> {
+    for (const call of session.pending) {
+      try {
+        this.server.respond(call.requestId, {
+          contentItems: [{ type: 'inputText', text: 'The user cancelled this tool call.' }],
+          success: false,
+        })
+      } catch {
+        /* app-server may already be gone */
+      }
+    }
+    session.pending = []
+  }
+
+  /**
+   * Interrupt the thread's current turn and drain its remaining events (up to
+   * `timeoutMs`) so that the next user message starts a fresh turn instead of
+   * consuming the interrupted turn's leftover deltas and `turn/completed`.
+   * When the turn never settles, the thread is marked broken and replaced on
+   * the next request.
+   */
+  private async cancelTurn(session: Session, timeoutMs = 5000): Promise<void> {
+    await this.cancelPendingToolCalls(session)
+    const turnId = session.turnId
+    if (turnId !== undefined) {
+      await this.server.interrupt(session.threadId, turnId).catch(() => {})
+    }
+    session.backlog = []
+    let settled = turnId === undefined
+    const deadline = Date.now() + timeoutMs
+    try {
+      while (!settled) {
+        const remaining = deadline - Date.now()
+        if (remaining <= 0) break
+        const event = await this.server.nextEvent(session.threadId, AbortSignal.timeout(remaining))
+        if (event.method !== 'turn/completed') continue
+        const turn = event.params.turn as Record<string, unknown> | undefined
+        if (typeof turn?.id === 'string' && turn.id !== turnId) continue
+        settled = true
+      }
+    } catch {
+      /* timeout or aborted wait */
+    }
+    session.turnId = undefined
+    session.backlog = []
+    if (!settled) session.broken = true
+  }
+
   private async nextEvent(session: Session, signal?: AbortSignal): Promise<ServerEvent> {
     return session.backlog.shift() ?? this.server.nextEvent(session.threadId, signal)
   }
@@ -239,7 +418,12 @@ export class CodexAppServerAdapter extends LlmAdapter {
       if (event.requestId === undefined || typeof callId !== 'string' || typeof tool !== 'string') {
         throw new LlmError('Malformed Codex dynamic tool request', 'INVALID_RESPONSE')
       }
-      calls.push({ requestId: event.requestId, callId, name: tool, arguments: args })
+      calls.push({
+        requestId: event.requestId,
+        callId,
+        name: session.toolNames.get(tool) ?? tool,
+        arguments: args,
+      })
     }
     add(first)
 
@@ -261,24 +445,62 @@ export class CodexAppServerAdapter extends LlmAdapter {
     return calls
   }
 
+  /**
+   * Turn one completed Codex `imageGeneration` item into a Harness image block
+   * (bytes come as base64 in `result`, with Codex's saved file as fallback).
+   */
+  private async generatedImageBlock(item: Record<string, unknown>): Promise<ContentBlock | undefined> {
+    if (item.status !== 'completed') return undefined
+    let data: Uint8Array | undefined
+    if (typeof item.result === 'string' && item.result.length > 0) {
+      data = Buffer.from(item.result, 'base64')
+    } else if (typeof item.savedPath === 'string') {
+      try {
+        data = await readFile(item.savedPath)
+      } catch {
+        data = undefined
+      }
+    }
+    if (data === undefined || data.length === 0) return undefined
+    const attachments = this.resolveAttachments()
+    if (attachments?.saveImage === undefined) {
+      return typeof item.savedPath === 'string'
+        ? { type: 'text', text: `[image saved: ${item.savedPath}]` }
+        : undefined
+    }
+    const ref = await attachments.saveImage({ data, mediaType: 'image/png' }) as
+      Extract<ContentBlock, { type: 'image' }>['attachment']
+    return { type: 'image', attachment: ref }
+  }
+
   async * stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
     if (options.stop !== undefined || options.temperature !== undefined || options.maxTokens !== undefined) {
       throw new LlmError('Codex app-server does not expose stop, temperature, or maxTokens per turn', 'UNSUPPORTED_OPTION')
     }
-    if (options.messages.some(message => message.content.some(block => block.type === 'image'))) {
-      throw new LlmError('Codex app-server image bridging is not implemented', 'UNSUPPORTED_CONTENT')
-    }
 
-    const session = await this.session(options)
-    if (session.pending.length > 0) {
+    let session = await this.session(options)
+    const results = toolResults(options)
+    const stalePending = session.pending.length > 0 && session.pending.some(call => !results.has(call.callId))
+    if (session.pending.length > 0 && !stalePending) {
       await this.resumeTools(session, options)
     } else {
-      const firstInput = session.replay !== undefined ? session.replay : newUserText(options)
-      session.replay = undefined
+      if (stalePending) {
+        // The previous turn was stopped while a tool call was pending and the
+        // user moved on: cancel that turn, then start the new message fresh.
+        await this.cancelTurn(session)
+        if (session.broken === true) session = await this.session(options)
+      }
+      let input: Record<string, unknown>[]
+      if (session.replay !== undefined) {
+        input = [{ type: 'text', text: session.replay }]
+        session.replay = undefined
+      } else {
+        input = await newUserInput(options, this.resolveAttachments, options.signal)
+      }
       session.turnId = await this.server.startTurn(session.threadId, {
         model: options.model,
         ...options.reasoningEffort === undefined ? {} : { effort: String(options.reasoningEffort) },
-        input: [{ type: 'text', text: firstInput }],
+        input,
       })
     }
 
@@ -310,6 +532,15 @@ export class CodexAppServerAdapter extends LlmAdapter {
         }
         if (event.method === 'item/completed') {
           const item = eventThreadItem(event)
+          if (item?.type === 'imageGeneration') {
+            const generated = await this.generatedImageBlock(item)
+            if (generated !== undefined) {
+              const index = nextIndex++
+              yield { type: 'block-start', index, blockType: generated.type }
+              yield { type: 'block-end', index, block: generated }
+            }
+            continue
+          }
           const id = typeof item?.id === 'string' ? item.id : ''
           const block = open.get(id)
           if (block !== undefined) {
@@ -366,8 +597,8 @@ export class CodexAppServerAdapter extends LlmAdapter {
         }
       }
     } catch (error) {
-      if (options.signal?.aborted && session.turnId !== undefined) {
-        await this.server.interrupt(session.threadId, session.turnId).catch(() => {})
+      if (options.signal?.aborted) {
+        await this.cancelTurn(session).catch(() => {})
       }
       throw error
     }
@@ -376,7 +607,10 @@ export class CodexAppServerAdapter extends LlmAdapter {
 
 export function apply(ctx: Context): void {
   const server = new AppServer()
-  ctx.llm.registerAdapter([PROVIDER], new CodexAppServerAdapter(server))
+  ctx.llm.registerAdapter([PROVIDER], new CodexAppServerAdapter(
+    server,
+    () => ctx.get('attachments') as unknown as AttachmentImageReader | undefined,
+  ))
   ctx.effect(() => () => server.close(), 'llm-codex-app-server.close')
   ctx.inject(['webServer'], (webCtx) => {
     webCtx.effect(() => webCtx.webServer.register(oauthRoute(server)), 'llm-codex-app-server.oauth-route')

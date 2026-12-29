@@ -40,6 +40,46 @@ You do not need an OpenAI API key. The package does not copy another Codex insta
   `options.system` is empty for loop-built requests.
 - **Declared compatibility.** `engines.dsh` and `dsh.compatibility.dshReleases` mark DSH
   0.2.x releases as supported.
+- **Reserved `mcp__*` tool names (local patch, 0.4.2).** Codex app-server 0.180.0 rejects
+  dynamic tools named `mcp` or starting with `mcp__` (`dynamic tool name is reserved`),
+  which broke every session with DSH MCP tools (e.g. `mcp__nx__nx_add_base_view`). The
+  adapter now sends such names as `mcp_<server>__<tool>` on the Codex wire and maps the
+  `item/tool/call` name back to the DSH tool name. Names with characters outside
+  `[a-zA-Z0-9_-]`, over 128 characters, or colliding wire names are sanitized/disambiguated
+  as well.
+- **No visible console for the Windows app-server (local patch, 0.4.3).** On Windows the
+  native `codex.exe` is a console program; spawning it through the Node wrapper from the
+  GUI Harness allocated a visible Windows Terminal window, and closing that window killed
+  the app-server with `STATUS_CONTROL_C_EXIT` (`3221225786` / `0xC000013A`). The app-server
+  now spawns the native `codex.exe` directly with `windowsHide: true`, so no console window
+  appears and it cannot be killed by closing one.
+- **Image input (local patch, 0.4.4).** The adapter no longer throws
+  `Codex app-server image bridging is not implemented` when a conversation contains images.
+  Image blocks in the new user input are read through the Harness `attachments` service and
+  sent as Codex `turn/start.input` `image` items with base64 data URLs; images in earlier
+  history are not re-sent (the Codex thread owns its history).
+- **Image generation on the ChatGPT plan (local patch, 0.4.5).** Each Codex thread is started
+  with a complete `config.features` table that keeps every other built-in tool disabled but
+  enables `image_generation`; the base instructions tell the model it may use the built-in
+  `image_gen` tool when asked to create or edit an image. Completed `imageGeneration` items
+  (base64 PNG in `result`, saved file as fallback) are stored through the Harness attachment
+  service and yielded as assistant `image` blocks, so the picture is shown in the chat and
+  saved under `<CODEX_HOME>/generated_images/<thread>/`. No `OPENAI_API_KEY` is needed — it
+  uses the signed-in ChatGPT plan, and the model must be a plan that offers image generation.
+- **Bundled Codex skills hidden from the model (local patch, 0.4.6).** Codex advertises its
+  bundled system skills (including `imagegen`) in the model context; inside Harness the model
+  then called the Harness `skill` tool with `imagegen` and failed with "skill imagegen is
+  unknown or no longer available". The app-server is now started with
+  `-c skills.bundled.enabled=false`, so those skills are not advertised and the model calls
+  the built-in `image_gen` tool directly.
+- **Stopping a turn no longer breaks the next message (local patch, 0.4.7).** After an abort
+  the adapter used to leave the interrupted Codex turn's remaining deltas and
+  `turn/completed` in the thread queue (or a pending dynamic tool call in the session), so the
+  next message immediately finished as "aborted" or failed until resent. On abort the adapter
+  now answers pending tool calls as cancelled, interrupts the turn, and drains its events
+  (5 s timeout, then the thread is replaced with a replayed conversation); a stale pending
+  tool call followed by a new user message is cancelled the same way and the new message
+  starts a fresh turn.
 
 ## Requirements
 
